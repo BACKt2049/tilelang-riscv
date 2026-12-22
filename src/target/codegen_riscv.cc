@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <functional>
 #include <optional>
 #include <sstream>
@@ -7824,7 +7825,96 @@ private:
     return CreateScratchAlloca(memref_type, dynamic_sizes);
   }
 
-  mlir::Value CreateAlloca(const tir::Buffer &buffer) {
+  bool IsProvablyOverwrittenByFirstStmt(const tir::Buffer &buffer,
+                                          const tir::Stmt &body) {
+    const char *disable_env = std::getenv("TILELANG_RISCV_DISABLE_FILL_ELIM");
+    if (disable_env != nullptr && std::string(disable_env) == "1") {
+      return false;
+    }
+    if (buffer.scope() != "local.fragment") {
+      return false;
+    }
+    tir::Stmt cur = body;
+    while (cur.defined()) {
+      if (const auto *seq = cur.as<tir::SeqStmtNode>()) {
+        if (seq->seq.empty()) {
+          return false;
+        }
+        cur = seq->seq[0];
+        continue;
+      }
+      if (const auto *realize = cur.as<tir::BlockRealizeNode>()) {
+        if (!tir::is_one(realize->predicate) ||
+            !realize->block->alloc_buffers.empty()) {
+          return false;
+        }
+        cur = realize->block->body;
+        continue;
+      }
+      if (const auto *block = cur.as<tir::BlockNode>()) {
+        if (!block->alloc_buffers.empty()) {
+          return false;
+        }
+        cur = block->body;
+        continue;
+      }
+      break;
+    }
+    const auto *eval = cur.as<tir::EvaluateNode>();
+    if (eval == nullptr) {
+      return false;
+    }
+    const auto *call = eval->value.as<tir::CallNode>();
+    if (call == nullptr) {
+      return false;
+    }
+    const auto *op_node = call->op.as<OpNode>();
+    if (op_node == nullptr ||
+        (op_node->name != "tl.tileop.copy" && op_node->name != "tl.copy" &&
+         op_node->name != "tl.tileop.tma_copy")) {
+      return false;
+    }
+    if (call->args.size() < 2U) {
+      return false;
+    }
+    tir::BufferRegion src_region = tl::NormalizeToBufferRegion(call->args[0]);
+    tir::BufferRegion dst_region = tl::NormalizeToBufferRegion(call->args[1]);
+    if (!dst_region->buffer.same_as(buffer)) {
+      return false;
+    }
+    if (src_region->buffer.same_as(buffer) ||
+        src_region->buffer->data.same_as(buffer->data)) {
+      return false;
+    }
+    bool src_references_dst = false;
+    tir::PostOrderVisit(call->args[0], [&](const ObjectRef &node) {
+      if (src_references_dst) {
+        return;
+      }
+      if (const auto *var = node.as<tir::VarNode>()) {
+        if (var == buffer->data.get()) {
+          src_references_dst = true;
+        }
+      }
+    });
+    if (src_references_dst) {
+      return false;
+    }
+    if (dst_region->region.size() != buffer->shape.size()) {
+      return false;
+    }
+    for (size_t i = 0; i < buffer->shape.size(); ++i) {
+      if (!tir::is_zero(dst_region->region[i]->min) ||
+          !analyzer_.CanProveEqual(dst_region->region[i]->extent,
+                                   buffer->shape[i])) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  mlir::Value CreateAlloca(const tir::Buffer &buffer,
+                           bool skip_zero_init = false) {
     mlir::MemRefType memref_type = LowerBufferMemRefType(buffer);
     llvm::SmallVector<mlir::Value, 4> dynamic_sizes =
         LowerDynamicSizes(buffer->shape);
@@ -7832,7 +7922,8 @@ private:
         LowerDynamicLayoutSymbols(buffer);
     mlir::Value alloc =
         CreateScratchAlloca(memref_type, dynamic_sizes, symbol_operands);
-    if (tl::IsSharedBuffer(buffer) || buffer.scope() == "local.fragment") {
+    if (!skip_zero_init &&
+        (tl::IsSharedBuffer(buffer) || buffer.scope() == "local.fragment")) {
       // Give CPU scratch storage deterministic contents. Partially populated
       // tiles may still participate in a full GEMM with masked accumulators;
       // stale stack NaNs would otherwise contaminate reductions even when the
@@ -8862,28 +8953,37 @@ private:
   void CopyBufferElement(const tir::Buffer &src_buffer, mlir::Value src_memref,
                          llvm::ArrayRef<mlir::Value> src_indices,
                          const tir::Buffer &dst_buffer, mlir::Value dst_memref,
-                         llvm::ArrayRef<mlir::Value> dst_indices) {
+                         llvm::ArrayRef<mlir::Value> dst_indices,
+                         bool dst_known_in_bounds = false) {
     // Tile copies zero-pad input tails and discard output tails. A dynamic
     // subview is not evidence that an entire tile lies within its parent.
+    auto emit_store = [&]() {
+      mlir::Value src_valid = BufferIndicesInBounds(src_buffer, src_indices);
+      auto load_if = builder_.create<mlir::scf::IfOp>(
+          loc_, src_valid,
+          [&](mlir::OpBuilder &b, mlir::Location loc) {
+            mlir::Value value =
+                b.create<mlir::memref::LoadOp>(loc, src_memref, src_indices);
+            value = CastValue(value, src_buffer->dtype, dst_buffer->dtype);
+            b.create<mlir::scf::YieldOp>(loc, value);
+          },
+          [&](mlir::OpBuilder &b, mlir::Location loc) {
+            b.create<mlir::scf::YieldOp>(loc,
+                                         CreateZeroValue(dst_buffer->dtype));
+          });
+      builder_.create<mlir::memref::StoreOp>(loc_, load_if.getResult(0),
+                                             dst_memref, dst_indices);
+    };
+    if (dst_known_in_bounds) {
+      emit_store();
+      return;
+    }
     mlir::Value dst_valid = BufferIndicesInBounds(dst_buffer, dst_indices);
     mlir::scf::IfOp store_if =
         builder_.create<mlir::scf::IfOp>(loc_, dst_valid, false);
     mlir::OpBuilder::InsertionGuard guard(builder_);
     builder_.setInsertionPointToStart(store_if.thenBlock());
-    mlir::Value src_valid = BufferIndicesInBounds(src_buffer, src_indices);
-    auto load_if = builder_.create<mlir::scf::IfOp>(
-        loc_, src_valid,
-        [&](mlir::OpBuilder &b, mlir::Location loc) {
-          mlir::Value value =
-              b.create<mlir::memref::LoadOp>(loc, src_memref, src_indices);
-          value = CastValue(value, src_buffer->dtype, dst_buffer->dtype);
-          b.create<mlir::scf::YieldOp>(loc, value);
-        },
-        [&](mlir::OpBuilder &b, mlir::Location loc) {
-          b.create<mlir::scf::YieldOp>(loc, CreateZeroValue(dst_buffer->dtype));
-        });
-    builder_.create<mlir::memref::StoreOp>(loc_, load_if.getResult(0),
-                                           dst_memref, dst_indices);
+    emit_store();
   }
 
   void LowerBufferRegionCopy(const tir::BufferRegion &src_region,
@@ -8903,6 +9003,7 @@ private:
         return;
       }
 
+      const bool dst_in_bounds = RegionSubviewFitsStaticShape(dst_region);
       EmitLoopNest(dst_region->region, [&](llvm::ArrayRef<mlir::Value> coords) {
         llvm::SmallVector<mlir::Value, 4> src_indices;
         src_indices.reserve(coords.size());
@@ -8923,7 +9024,7 @@ private:
         llvm::SmallVector<mlir::Value, 4> dst_indices =
             LowerRegionIndices(dst_region, coords);
         CopyBufferElement(src_buffer, src_memref, src_indices, dst_buffer,
-                          dst_memref, dst_indices);
+                          dst_memref, dst_indices, dst_in_bounds);
       });
       return;
     }
@@ -8951,6 +9052,7 @@ private:
       return;
     }
 
+    const bool dst_in_bounds = RegionSubviewFitsStaticShape(dst_region);
     EmitLoopNest(LogicalRegion(dst_region->region),
                  [&](llvm::ArrayRef<mlir::Value> coords) {
                    llvm::SmallVector<mlir::Value, 4> src_indices =
@@ -8958,7 +9060,8 @@ private:
                    llvm::SmallVector<mlir::Value, 4> dst_indices =
                        LowerLogicalRegionIndices(dst_region, coords);
                    CopyBufferElement(src_buffer, src_memref, src_indices,
-                                     dst_buffer, dst_memref, dst_indices);
+                                     dst_buffer, dst_memref, dst_indices,
+                                     dst_in_bounds);
                  });
   }
 
@@ -12399,7 +12502,8 @@ private:
         continue;
       }
       ValidateAllocaBufferLayout(buffer);
-      mlir::Value alloc = CreateAlloca(buffer);
+      mlir::Value alloc = CreateAlloca(
+          buffer, IsProvablyOverwrittenByFirstStmt(buffer, op->body));
       if (std::optional<PrimExpr> init = LookupLocalVarInitFromAnnotations(
               op->annotations, buffer->data)) {
         InitializeAllocaFromExpr(alloc, buffer->shape, buffer->dtype,

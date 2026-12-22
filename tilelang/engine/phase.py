@@ -252,6 +252,9 @@ def OptimizeForTarget(mod: IRModule, target: Target) -> IRModule:
         mod = tir.transform.LowerInitBlock()(mod)
         mod = tir.transform.Simplify()(mod)
         mod = tir.transform.RemoveNoOp()(mod)
+        mod = tilelang.transform.OptimizeForRISCV()(mod)
+        mod = tir.transform.Simplify()(mod)
+        mod = tir.transform.RemoveNoOp()(mod)
         return mod
 
     pass_ctx = tilelang.transform.get_pass_context()

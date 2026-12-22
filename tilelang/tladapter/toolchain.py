@@ -196,7 +196,7 @@ def toolchain_summary() -> dict[str, str]:
     optimizer = resolve_optimizer(required=False)
     if optimizer is not None:
         summary["optimizer"] = str(optimizer)
-    for tool in ("buddy-opt", "buddy-translate", "mlir-opt", "mlir-translate", "llc", "clang", "ld.lld"):
+    for tool in ("buddy-opt", "buddy-translate", "mlir-opt", "mlir-translate", "opt", "llc", "clang", "ld.lld"):
         tool_path = resolve_tool(tool, required=False)
         if tool_path is not None:
             summary[tool.replace("-", "_")] = str(tool_path)

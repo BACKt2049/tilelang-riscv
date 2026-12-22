@@ -926,8 +926,12 @@ def build_host_shared_library(
     triple: str | None = None,
     pipeline=None,
     clang_flags: list[str] | None = None,
+    non_restrict_params: set[str] | None = None,
 ) -> Path:
-    llvm_ir = emit_llvm_ir(value, pipeline=pipeline)
+    emit_kwargs = {"pipeline": pipeline, "non_restrict_params": non_restrict_params}
+    if triple is not None:
+        emit_kwargs["triple"] = triple
+    llvm_ir = emit_llvm_ir(value, **emit_kwargs)
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     llvm_root = resolve_llvm_root()
@@ -1049,6 +1053,7 @@ def load_host_module(
     triple: str | None = None,
     pipeline=None,
     clang_flags: list[str] | None = None,
+    non_restrict_params: set[str] | None = None,
 ) -> HostKernelLibrary:
     mlir_source = emit_mlir(value)
     signature = _select_signature(mlir_source, function_name)
@@ -1064,6 +1069,7 @@ def load_host_module(
         triple=triple,
         pipeline=pipeline,
         clang_flags=clang_flags,
+        non_restrict_params=non_restrict_params,
     )
     return HostKernelLibrary(out_path, signature, owned_tempdir=owned_tempdir)
 

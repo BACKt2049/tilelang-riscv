@@ -349,15 +349,468 @@ def emit_mlir(value: Any, path: str | os.PathLike[str] | None = None) -> str:
     return _write_text_if_requested(_extract_mlir_source(value), path)
 
 
+
+def _split_llvm_top_level(text: str, delimiter: str = ",") -> list[str]:
+    parts: list[str] = []
+    current: list[str] = []
+    depth = 0
+    pairs = {"<": ">", "(": ")", "[": "]", "{": "}"}
+    closers = set(pairs.values())
+    for ch in text:
+        if ch in pairs:
+            depth += 1
+        elif ch in closers:
+            depth -= 1
+        if ch == delimiter and depth == 0:
+            piece = "".join(current).strip()
+            if piece:
+                parts.append(piece)
+            current = []
+            continue
+        current.append(ch)
+    tail = "".join(current).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _find_matching_paren(text: str, open_idx: int) -> int:
+    depth = 0
+    for idx in range(open_idx, len(text)):
+        if text[idx] == "(":
+            depth += 1
+        elif text[idx] == ")":
+            depth -= 1
+            if depth == 0:
+                return idx
+    return -1
+
+
+_LLVM_SSA_RE = re.compile(r"(?<![\w\d_.$-])(%[\w\d_.$-]+)(?![\w\d_.$-])")
+_LLVM_DEFINE_RE = re.compile(r"^\s*define\b.*@[^\s(]+\(")
+_LLVM_LOAD_BFLOAT_RE = re.compile(
+    r"^(?P<indent>\s*)(?P<var>%[\w\d_.$-]+)\s*=\s*load\s+bfloat\s*,\s*(?P<rest>ptr\s+.+)$"
+)
+_LLVM_STORE_BFLOAT_RE = re.compile(
+    r"^(?P<indent>\s*)store\s+bfloat\s+(?P<val>%[\w\d_.$-]+)\s*,\s*(?P<rest>ptr\s+.+)$"
+)
+
+
+def _iter_llvm_functions(lines: list[str]):
+    """Yield (start_idx, end_idx_inclusive) for each `define ... { ... }` block."""
+    i = 0
+    n = len(lines)
+    while i < n:
+        if _LLVM_DEFINE_RE.match(lines[i]) and "{" in lines[i]:
+            start = i
+            j = i + 1
+            while j < n and lines[j].strip() != "}":
+                j += 1
+            if j < n:
+                yield start, j
+                i = j + 1
+                continue
+        i += 1
+
+
+def _annotate_llvm_memref_ptr_attrs(
+    llvm_ir: str,
+    *,
+    non_restrict_params: set[str] | None = None,
+) -> str:
+    """Annotate MLIR-lowered memref aligned pointer args with `noalias`/`readonly`."""
+    if os.environ.get("TILELANG_RISCV_DISABLE_NOALIAS", "") == "1":
+        return llvm_ir
+
+    lines = llvm_ir.splitlines()
+    for fn_start, fn_end in _iter_llvm_functions(lines):
+        header = lines[fn_start]
+        open_idx = header.find("(")
+        close_idx = _find_matching_paren(header, open_idx) if open_idx != -1 else -1
+        if open_idx == -1 or close_idx == -1:
+            continue
+
+        params_str = header[open_idx + 1 : close_idx]
+        raw_params = _split_llvm_top_level(params_str)
+        ptr_params: dict[int, tuple[list[str], str]] = {}
+        ptr_roots: dict[str, set[str]] = {}
+        for idx, raw in enumerate(raw_params):
+            tokens = raw.split()
+            if len(tokens) >= 2 and tokens[0] == "ptr" and tokens[-1].startswith("%"):
+                var_name = tokens[-1]
+                ptr_params[idx] = (tokens, var_name)
+                ptr_roots[var_name] = {var_name}
+
+        if not ptr_params:
+            continue
+
+        body_lines = lines[fn_start + 1 : fn_end]
+        agg_slot_roots: dict[tuple[str, int], set[str]] = {}
+
+        # Propagate pointer roots across memref aggregate builders and pointer arithmetic.
+        for _ in range(8):
+            changed = False
+            for line in body_lines:
+                stripped = line.strip()
+                if not stripped or stripped.startswith(";"):
+                    continue
+                if "= insertvalue " in stripped:
+                    lhs, rhs = stripped.split("=", 1)
+                    dst = lhs.strip()
+                    parts = _split_llvm_top_level(rhs.strip()[len("insertvalue ") :])
+                    if len(parts) >= 3 and parts[2].isdigit():
+                        agg_tok = parts[0].split()[-1]
+                        val_parts = parts[1].split()
+                        field_idx = int(parts[2])
+                        for slot in (0, 1):
+                            if (agg_tok, slot) in agg_slot_roots and slot != field_idx:
+                                before = len(agg_slot_roots.get((dst, slot), set()))
+                                agg_slot_roots.setdefault((dst, slot), set()).update(
+                                    agg_slot_roots[(agg_tok, slot)]
+                                )
+                                changed |= len(agg_slot_roots[(dst, slot)]) != before
+                        if field_idx in (0, 1) and len(val_parts) >= 2 and val_parts[0] == "ptr":
+                            v = val_parts[-1]
+                            if v in ptr_roots:
+                                before = len(agg_slot_roots.get((dst, field_idx), set()))
+                                agg_slot_roots.setdefault((dst, field_idx), set()).update(ptr_roots[v])
+                                changed |= len(agg_slot_roots[(dst, field_idx)]) != before
+                elif "= extractvalue " in stripped:
+                    lhs, rhs = stripped.split("=", 1)
+                    dst = lhs.strip()
+                    parts = _split_llvm_top_level(rhs.strip()[len("extractvalue ") :])
+                    if len(parts) == 2 and parts[1].isdigit():
+                        agg_tok = parts[0].split()[-1]
+                        field_idx = int(parts[1])
+                        if (agg_tok, field_idx) in agg_slot_roots:
+                            before = len(ptr_roots.get(dst, set()))
+                            ptr_roots.setdefault(dst, set()).update(agg_slot_roots[(agg_tok, field_idx)])
+                            changed |= len(ptr_roots[dst]) != before
+                elif "= getelementptr " in stripped:
+                    lhs, rhs = stripped.split("=", 1)
+                    dst = lhs.strip()
+                    parts = _split_llvm_top_level(rhs.strip()[len("getelementptr ") :])
+                    for part in parts[1:]:
+                        toks = part.split()
+                        if len(toks) >= 2 and toks[0] == "ptr" and toks[1] in ptr_roots:
+                            before = len(ptr_roots.get(dst, set()))
+                            ptr_roots.setdefault(dst, set()).update(ptr_roots[toks[1]])
+                            changed |= len(ptr_roots[dst]) != before
+                            break
+                elif "= bitcast ptr " in stripped or "= addrspacecast ptr " in stripped:
+                    m_cast = re.match(
+                        r"^(%[\w\d_.$-]+)\s*=\s*(?:bitcast|addrspacecast)\s+ptr\s+(%[\w\d_.$-]+)\s+to\s+ptr\b",
+                        stripped,
+                    )
+                    if m_cast:
+                        dst, src_v = m_cast.group(1), m_cast.group(2)
+                        if src_v in ptr_roots:
+                            before = len(ptr_roots.get(dst, set()))
+                            ptr_roots.setdefault(dst, set()).update(ptr_roots[src_v])
+                            changed |= len(ptr_roots[dst]) != before
+                elif "= phi ptr " in stripped:
+                    lhs, rhs = stripped.split("=", 1)
+                    dst = lhs.strip()
+                    for inc in re.findall(r"\[\s*(%[\w\d_.$-]+)\s*,", rhs):
+                        if inc in ptr_roots:
+                            before = len(ptr_roots.get(dst, set()))
+                            ptr_roots.setdefault(dst, set()).update(ptr_roots[inc])
+                            changed |= len(ptr_roots[dst]) != before
+                elif "= select " in stripped and ", ptr " in stripped:
+                    lhs, rhs = stripped.split("=", 1)
+                    dst = lhs.strip()
+                    for inc in re.findall(r"\bptr\s+(%[\w\d_.$-]+)", rhs):
+                        if inc in ptr_roots:
+                            before = len(ptr_roots.get(dst, set()))
+                            ptr_roots.setdefault(dst, set()).update(ptr_roots[inc])
+                            changed |= len(ptr_roots[dst]) != before
+            if not changed:
+                break
+
+        def _agg_roots(tok: str) -> set[str]:
+            return agg_slot_roots.get((tok, 0), set()) | agg_slot_roots.get((tok, 1), set())
+
+        sibling_pairs: set[tuple[str, str]] = set()
+        for (agg_tok, slot), r0 in agg_slot_roots.items():
+            if slot != 0:
+                continue
+            r1 = agg_slot_roots.get((agg_tok, 1), set())
+            if r0 and r1 and r0.isdisjoint(r1):
+                for a in r0:
+                    for b in r1:
+                        sibling_pairs.add((a, b))
+
+        used_roots: set[str] = set()
+        written_roots: set[str] = set()
+        escaped_noalias_roots: set[str] = set()
+        allow_noalias = not bool(non_restrict_params)
+
+        for line in body_lines:
+            stripped = line.strip()
+            if not stripped or stripped.startswith(";"):
+                continue
+            if "inttoptr" in stripped or "ptrtoint" in stripped:
+                allow_noalias = False
+
+            if stripped.startswith("store "):
+                parts = _split_llvm_top_level(stripped[len("store ") :])
+                if len(parts) >= 2:
+                    val_toks = parts[0].split()
+                    addr_toks = parts[1].split()
+                    if len(addr_toks) >= 2 and addr_toks[0] == "ptr" and addr_toks[1] in ptr_roots:
+                        roots = ptr_roots[addr_toks[1]]
+                        used_roots.update(roots)
+                        written_roots.update(roots)
+                    if val_toks:
+                        val_ssa = val_toks[-1]
+                        val_roots = set()
+                        if len(val_toks) >= 2 and val_toks[0] == "ptr" and val_ssa in ptr_roots:
+                            val_roots.update(ptr_roots[val_ssa])
+                        val_roots.update(_agg_roots(val_ssa))
+                        if val_roots:
+                            used_roots.update(val_roots)
+                            written_roots.update(val_roots)
+                            escaped_noalias_roots.update(val_roots)
+                continue
+
+            if "= load " in stripped:
+                _, rhs = stripped.split("=", 1)
+                parts = _split_llvm_top_level(rhs.strip())
+                if len(parts) >= 2:
+                    addr_toks = parts[1].split()
+                    if len(addr_toks) >= 2 and addr_toks[0] == "ptr" and addr_toks[1] in ptr_roots:
+                        used_roots.update(ptr_roots[addr_toks[1]])
+                continue
+
+            # Ignore pure non-dereferencing pointer/aggregate operations.
+            if any(
+                op in stripped
+                for op in (
+                    "= insertvalue ",
+                    "= extractvalue ",
+                    "= getelementptr ",
+                    "= bitcast ",
+                    "= addrspacecast ",
+                    "= phi ",
+                    "= select ",
+                )
+            ):
+                continue
+
+            # Conservatively mark calls, atomics, ptrtoint, etc. (including aggregate memref args).
+            for m_ssa in _LLVM_SSA_RE.finditer(stripped):
+                tok = m_ssa.group(1)
+                roots = ptr_roots.get(tok, set()) | _agg_roots(tok)
+                if roots:
+                    used_roots.update(roots)
+                    written_roots.update(roots)
+                    escaped_noalias_roots.update(roots)
+
+        # Two pointer slots from the same MemRef descriptor alias the same allocation.
+        for a, b in sibling_pairs:
+            if a in used_roots and b in used_roots:
+                escaped_noalias_roots.add(a)
+                escaped_noalias_roots.add(b)
+
+        for idx, (tokens, var_name) in ptr_params.items():
+            if var_name not in used_roots:
+                continue
+            attrs = tokens[1:-1]
+            if allow_noalias and var_name not in escaped_noalias_roots and "noalias" not in attrs:
+                attrs.append("noalias")
+            if var_name not in written_roots and "readonly" not in attrs:
+                attrs.append("readonly")
+            raw_params[idx] = " ".join(["ptr", *attrs, var_name])
+
+        lines[fn_start] = f"{header[: open_idx + 1]}{', '.join(raw_params)}{header[close_idx:]}"
+
+    return "\n".join(lines) + ("\n" if llvm_ir.endswith("\n") else "")
+
+
+def _rewrite_pure_bfloat_copies_to_i16(llvm_ir: str) -> str:
+    """Rewrite pure bfloat load->store copies to i16 bit copies to avoid soft-fp bitcasts."""
+    if os.environ.get("TILELANG_RISCV_DISABLE_BF16_BITCOPY", "") == "1":
+        return llvm_ir
+
+    lines = llvm_ir.splitlines()
+    for fn_start, fn_end in _iter_llvm_functions(lines):
+        ssa_lines: dict[str, list[int]] = {}
+        bfloat_loads: list[tuple[int, str]] = []
+        for idx in range(fn_start + 1, fn_end):
+            line = lines[idx]
+            for m_ssa in _LLVM_SSA_RE.finditer(line):
+                ssa_lines.setdefault(m_ssa.group(1), []).append(idx)
+            m_load = _LLVM_LOAD_BFLOAT_RE.match(line)
+            if m_load:
+                bfloat_loads.append((idx, m_load.group("var")))
+
+        for def_idx, var_name in bfloat_loads:
+            occ_lines = ssa_lines.get(var_name, [])
+            if len(occ_lines) < 2 or occ_lines.count(def_idx) != 1:
+                continue
+            use_indices = [idx for idx in occ_lines if idx != def_idx]
+            if not use_indices:
+                continue
+            all_pure_stores = True
+            for u_idx in use_indices:
+                m_store = _LLVM_STORE_BFLOAT_RE.match(lines[u_idx])
+                if not m_store or m_store.group("val") != var_name or use_indices.count(u_idx) != 1:
+                    all_pure_stores = False
+                    break
+            if not all_pure_stores:
+                continue
+
+            m_def = _LLVM_LOAD_BFLOAT_RE.match(lines[def_idx])
+            assert m_def is not None
+            lines[def_idx] = f"{m_def.group('indent')}{var_name} = load i16, {m_def.group('rest')}"
+            for u_idx in use_indices:
+                m_st = _LLVM_STORE_BFLOAT_RE.match(lines[u_idx])
+                assert m_st is not None
+                lines[u_idx] = f"{m_st.group('indent')}store i16 {var_name}, {m_st.group('rest')}"
+
+    return "\n".join(lines) + ("\n" if llvm_ir.endswith("\n") else "")
+
+
+def _resolve_llvm_opt_level(opt_level: str | None = None) -> str:
+    level = (
+        os.environ.get("TILELANG_RISCV_LLVM_OPT_LEVEL", "2")
+        if opt_level is None
+        else str(opt_level)
+    ).strip().lower()
+    if level in {"off", "none", ""}:
+        return "0"
+    if level not in {"0", "1", "2", "3", "s", "z"}:
+        raise ValueError(f"Unsupported TILELANG_RISCV_LLVM_OPT_LEVEL: {level!r}")
+    return level
+
+
+_LLVM_ANY_LOAD_RE = re.compile(r"^\s*(?P<var>%[\w\d_.$-]+)\s*=\s*load\s+")
+_LLVM_ANY_STORE_RE = re.compile(r"^\s*store\s+\S+\s+(?P<val>%[\w\d_.$-]+)\s*,\s*ptr\s+")
+_LLVM_ATTR_DEF_RE = re.compile(r"^attributes\s+#(?P<id>\d+)\s*=\s*\{(?P<body>.*)\}\s*$")
+
+
+def _mark_broadcast_no_builtin_memcpy(llvm_ir: str) -> str:
+    """Protect broadcast-reuse loads (reused across >=2 stores or an inner loop) from memcpy splitting."""
+    lines = llvm_ir.splitlines()
+    existing_attrs: dict[int, str] = {}
+    max_attr_id = -1
+    for line in lines:
+        m_attr = _LLVM_ATTR_DEF_RE.match(line)
+        if m_attr:
+            attr_id = int(m_attr.group("id"))
+            existing_attrs[attr_id] = m_attr.group("body").strip()
+            if attr_id > max_attr_id:
+                max_attr_id = attr_id
+
+    extra_attr_defs: list[str] = []
+    for fn_start, fn_end in _iter_llvm_functions(lines):
+        load_blocks: dict[str, int] = {}
+        store_counts: dict[str, int] = {}
+        cross_block_store = False
+        block_id = 0
+        for idx in range(fn_start + 1, fn_end):
+            line = lines[idx]
+            stripped = line.strip()
+            if stripped and not stripped.startswith(";") and (
+                stripped.endswith(":") or re.match(r"^\d+:\s*(;.*)?$", stripped)
+            ):
+                block_id += 1
+                continue
+            m_load = _LLVM_ANY_LOAD_RE.match(line)
+            if m_load:
+                load_blocks[m_load.group("var")] = block_id
+            m_store = _LLVM_ANY_STORE_RE.match(line)
+            if m_store:
+                val = m_store.group("val")
+                store_counts[val] = store_counts.get(val, 0) + 1
+                if val in load_blocks and load_blocks[val] != block_id:
+                    cross_block_store = True
+
+        if not cross_block_store and not any(
+            store_counts.get(v, 0) >= 2 for v in load_blocks
+        ):
+            continue
+
+        header = lines[fn_start]
+        if '"no-builtin-memcpy"' in header:
+            continue
+        open_idx = header.find("(")
+        close_idx = _find_matching_paren(header, open_idx) if open_idx != -1 else -1
+        if close_idx == -1:
+            continue
+        prefix = header[: close_idx + 1]
+        suffix = header[close_idx + 1 :]
+        brace_idx = suffix.rfind("{")
+        if brace_idx == -1:
+            continue
+        between = suffix[:brace_idx]
+        tail = suffix[brace_idx:]
+
+        m_grp = re.search(r"#(\d+)\b", between)
+        if m_grp:
+            old_id = int(m_grp.group(1))
+            old_body = existing_attrs.get(old_id, "")
+            if '"no-builtin-memcpy"' in old_body:
+                continue
+            max_attr_id += 1
+            new_body = f'{old_body} "no-builtin-memcpy"'.strip()
+            extra_attr_defs.append(f"attributes #{max_attr_id} = {{ {new_body} }}")
+            new_between = between[: m_grp.start()] + f"#{max_attr_id}" + between[m_grp.end() :]
+            lines[fn_start] = prefix + new_between + tail
+        else:
+            max_attr_id += 1
+            extra_attr_defs.append(f'attributes #{max_attr_id} = {{ "no-builtin-memcpy" }}')
+            bang_idx = between.find("!")
+            if bang_idx != -1:
+                new_between = between[:bang_idx].rstrip() + f" #{max_attr_id} " + between[bang_idx:]
+            else:
+                new_between = between.rstrip() + f" #{max_attr_id} "
+            lines[fn_start] = prefix + new_between + tail
+
+    if extra_attr_defs:
+        lines.extend(extra_attr_defs)
+    return "\n".join(lines) + ("\n" if llvm_ir.endswith("\n") else "")
+
+
+def _optimize_llvm_ir(
+    llvm_ir: str,
+    *,
+    opt_level: str | None = None,
+    triple: str = DEFAULT_RISCV_TRIPLE,
+    mattr: str | None = None,
+) -> str:
+    """Run LLVM `opt -O<level>` middle-end passes when available and enabled."""
+    level = _resolve_llvm_opt_level(opt_level)
+    if level == "0":
+        return llvm_ir
+    opt_tool = resolve_tool("opt", required=False)
+    if opt_tool is None:
+        return llvm_ir
+    prepared = _mark_broadcast_no_builtin_memcpy(llvm_ir)
+    cmd = [str(opt_tool), f"-mtriple={triple}"]
+    resolved_mattr = os.environ.get("TILELANG_RISCV_MATTR") if mattr is None else mattr
+    if resolved_mattr:
+        cmd.append(f"-mattr={resolved_mattr}")
+    cmd.extend([f"-O{level}", "-S"])
+    return _run_checked(cmd, input_text=prepared).stdout
+
+
 def emit_llvm_ir(
     value: Any,
     path: str | os.PathLike[str] | None = None,
     *,
     pipeline: Pipeline | None = None,
+    non_restrict_params: set[str] | None = None,
+    opt_level: str | None = None,
+    triple: str = DEFAULT_RISCV_TRIPLE,
+    mattr: str | None = None,
 ) -> str:
     llvm_dialect_mlir = lower_to_llvm_dialect_mlir(value, pipeline=pipeline)
     proc = _run_checked([str(resolve_tool("mlir-translate")), "--mlir-to-llvmir"], input_text=llvm_dialect_mlir)
-    return _write_text_if_requested(proc.stdout, path)
+    llvm_ir = _annotate_llvm_memref_ptr_attrs(proc.stdout, non_restrict_params=non_restrict_params)
+    llvm_ir = _rewrite_pure_bfloat_copies_to_i16(llvm_ir)
+    llvm_ir = _optimize_llvm_ir(llvm_ir, opt_level=opt_level, triple=triple, mattr=mattr)
+    return _write_text_if_requested(llvm_ir, path)
 
 
 def _emit_llc_artifact(
@@ -367,23 +820,35 @@ def _emit_llc_artifact(
     triple: str = DEFAULT_RISCV_TRIPLE,
     path: str | os.PathLike[str] | None = None,
     pipeline: Pipeline | None = None,
+    non_restrict_params: set[str] | None = None,
+    opt_level: str | None = None,
+    mattr: str | None = None,
 ) -> bytes | str:
-    llvm_ir = emit_llvm_ir(value, pipeline=pipeline)
+    llvm_ir = emit_llvm_ir(
+        value,
+        pipeline=pipeline,
+        non_restrict_params=non_restrict_params,
+        opt_level=opt_level,
+        triple=triple,
+        mattr=mattr,
+    )
+    resolved_opt = _resolve_llvm_opt_level(opt_level)
+    llc_opt = "2" if resolved_opt in {"s", "z"} else resolved_opt
+    resolved_mattr = os.environ.get("TILELANG_RISCV_MATTR") if mattr is None else mattr
     with tempfile.TemporaryDirectory(prefix="tilelang-riscv-") as temp_dir:
         temp_dir_path = Path(temp_dir)
         ll_path = temp_dir_path / "kernel.ll"
         out_path = temp_dir_path / f"kernel.{'s' if filetype == 'asm' else 'o'}"
         ll_path.write_text(llvm_ir)
-        _run_checked(
-            [
-                str(resolve_tool("llc")),
-                f"-mtriple={triple}",
-                f"-filetype={filetype}",
-                str(ll_path),
-                "-o",
-                str(out_path),
-            ]
-        )
+        llc_cmd = [
+            str(resolve_tool("llc")),
+            f"-mtriple={triple}",
+            f"-O{llc_opt}",
+        ]
+        if resolved_mattr:
+            llc_cmd.append(f"-mattr={resolved_mattr}")
+        llc_cmd.extend([f"-filetype={filetype}", str(ll_path), "-o", str(out_path)])
+        _run_checked(llc_cmd)
         if filetype == "asm":
             text = out_path.read_text()
             if path is not None:
@@ -401,8 +866,18 @@ def emit_asm(
     *,
     triple: str = DEFAULT_RISCV_TRIPLE,
     pipeline: Pipeline | None = None,
+    non_restrict_params: set[str] | None = None,
+    opt_level: str | None = None,
 ) -> str:
-    return _emit_llc_artifact(value, filetype="asm", triple=triple, path=path, pipeline=pipeline)
+    return _emit_llc_artifact(
+        value,
+        filetype="asm",
+        triple=triple,
+        path=path,
+        pipeline=pipeline,
+        non_restrict_params=non_restrict_params,
+        opt_level=opt_level,
+    )
 
 
 def emit_object(
@@ -411,8 +886,18 @@ def emit_object(
     *,
     triple: str = DEFAULT_RISCV_TRIPLE,
     pipeline: Pipeline | None = None,
+    non_restrict_params: set[str] | None = None,
+    opt_level: str | None = None,
 ) -> bytes:
-    return _emit_llc_artifact(value, filetype="obj", triple=triple, path=path, pipeline=pipeline)
+    return _emit_llc_artifact(
+        value,
+        filetype="obj",
+        triple=triple,
+        path=path,
+        pipeline=pipeline,
+        non_restrict_params=non_restrict_params,
+        opt_level=opt_level,
+    )
 
 
 __all__ = [
