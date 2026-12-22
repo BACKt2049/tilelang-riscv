@@ -110,7 +110,16 @@ class RiscvKernelAdapter(BaseKernelAdapter):
             source_value = self.rt_mod if self.rt_mod is not None else self.device_kernel_source
             if source_value is None:
                 raise RuntimeError("No MLIR source module is available for host execution")
-            self._host_library = load_host_module(source_value)
+            non_restrict: set[str] = set()
+            if self.device_mod is not None:
+                for fn in self.device_mod.functions.values():
+                    attrs = getattr(fn, "attrs", None)
+                    if attrs and "tl.non_restrict_params" in attrs:
+                        non_restrict.update(str(v.name) for v in attrs["tl.non_restrict_params"])
+            self._host_library = load_host_module(
+                source_value,
+                non_restrict_params=non_restrict or None,
+            )
             self.libpath = str(self._host_library.path)
             self.executable = _ExportableSharedLibrary(self.libpath)
         return self._host_library
